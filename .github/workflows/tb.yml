@@ -1,0 +1,194 @@
+name: TortoiseBots
+
+# Started by the GitLab MR pipeline of tortoisebots/TortoiseBots when a dev -> main MR opens or
+# changes. Builds that exact commit on Linux and Windows and reports each job back to the MR
+# as a commit status. Never runs on its own.
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'Commit of tortoisebots/TortoiseBots to build'
+        required: true
+      pipeline:
+        description: 'GitLab pipeline id the statuses attach to'
+        required: true
+      core_ref:
+        description: 'Core branch, tag or commit'
+        default: 'main'
+
+concurrency:
+  group: tb-${{ inputs.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CORE_REPO: tortoise-wow/tortoise-wow
+  CORE_REF: ${{ inputs.core_ref || 'main' }}
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Report start to GitLab
+        shell: bash
+        env:
+          GL_TOKEN: ${{ secrets.GITLAB_TOKEN_TB }}
+        run: |
+          s=running
+          curl -sS --fail-with-body -X POST -H "PRIVATE-TOKEN: $GL_TOKEN" \
+            "https://gitlab.com/api/v4/projects/90139385/statuses/${{ inputs.sha }}" \
+            --data-urlencode "state=$s" --data-urlencode "name=github: ${{ github.job }}" \
+            --data-urlencode "pipeline_id=${{ inputs.pipeline }}" \
+            --data-urlencode "target_url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null
+      - name: Checkout core
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CORE_REPO }}
+          ref: ${{ env.CORE_REF }}
+          path: core
+
+      - name: Checkout module from GitLab
+        shell: bash
+        run: |
+          git clone -q --filter=blob:none https://gitlab.com/tortoisebots/TortoiseBots.git core/modules/TortoiseBots
+          git -C core/modules/TortoiseBots checkout -q ${{ inputs.sha }}
+
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build ccache lld pkg-config \
+            libace-dev default-libmysqlclient-dev libssl-dev \
+            zlib1g-dev libbz2-dev libboost-dev
+
+      # PCH is off: GCC rebuilds the precompiled header with different bytes
+      # on every run, so ccache could never reuse anything compiled with it.
+      - name: ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: linux-${{ env.CORE_REF }}
+          max-size: 2G
+
+      - name: Configure
+        working-directory: core
+        run: |
+          sed -i 's/-march=native/-march=x86-64-v2/g' CMakeLists.txt || true
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DUSE_EXTRACTORS=OFF \
+            -DALLOW_TURTLE_ADDONS=ON \
+            -DMODULES=static -DMODULE_TORTOISEBOTS=static \
+            -DUSE_PCH=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld \
+            -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld
+
+      - name: Build
+        working-directory: core
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Report result to GitLab
+        if: always()
+        shell: bash
+        env:
+          GL_TOKEN: ${{ secrets.GITLAB_TOKEN_TB }}
+        run: |
+          case "${{ job.status }}" in success) s=success;; cancelled) s=canceled;; *) s=failed;; esac
+          curl -sS --fail-with-body -X POST -H "PRIVATE-TOKEN: $GL_TOKEN" \
+            "https://gitlab.com/api/v4/projects/90139385/statuses/${{ inputs.sha }}" \
+            --data-urlencode "state=$s" --data-urlencode "name=github: ${{ github.job }}" \
+            --data-urlencode "pipeline_id=${{ inputs.pipeline }}" \
+            --data-urlencode "target_url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
+    steps:
+      - name: Report start to GitLab
+        shell: bash
+        env:
+          GL_TOKEN: ${{ secrets.GITLAB_TOKEN_TB }}
+        run: |
+          s=running
+          curl -sS --fail-with-body -X POST -H "PRIVATE-TOKEN: $GL_TOKEN" \
+            "https://gitlab.com/api/v4/projects/90139385/statuses/${{ inputs.sha }}" \
+            --data-urlencode "state=$s" --data-urlencode "name=github: ${{ github.job }}" \
+            --data-urlencode "pipeline_id=${{ inputs.pipeline }}" \
+            --data-urlencode "target_url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null
+      - name: Checkout core
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CORE_REPO }}
+          ref: ${{ env.CORE_REF }}
+          path: core
+
+      - name: Checkout module from GitLab
+        shell: bash
+        run: |
+          git clone -q --filter=blob:none https://gitlab.com/tortoisebots/TortoiseBots.git core/modules/TortoiseBots
+          git -C core/modules/TortoiseBots checkout -q ${{ inputs.sha }}
+
+      - name: Cache vcpkg packages (ACE)
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}\vcpkg-cache
+          key: vcpkg-ace-x64-windows-v1
+
+      - name: Install ACE via vcpkg
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "$env:VCPKG_DEFAULT_BINARY_CACHE" | Out-Null
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install ace:x64-windows
+          "ACE_ROOT=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows" | Out-File $env:GITHUB_ENV -Append
+
+      # Ninja + sccache instead of MSBuild so unchanged files come from the
+      # cache. sccache cannot cache MSVC precompiled headers or /MP, so PCH is
+      # off and /MP (meaningless under Ninja) is stripped, like -march above.
+      - name: MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1.13.0
+        with:
+          arch: x64
+
+      - name: sccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          variant: sccache
+          key: windows-${{ env.CORE_REF }}
+          max-size: 2G
+
+      - name: Configure
+        working-directory: core
+        shell: pwsh
+        run: |
+          (Get-Content CMakeLists.txt) -replace ' /MP', '' | Set-Content CMakeLists.txt
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DUSE_PCH=OFF `
+            -DUSE_EXTRACTORS=OFF `
+            -DALLOW_TURTLE_ADDONS=ON `
+            -DMODULES=static -DMODULE_TORTOISEBOTS=static `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
+            -DACE_ROOT="$env:ACE_ROOT"
+
+      - name: Build
+        working-directory: core
+        run: cmake --build build
+
+      - name: Report result to GitLab
+        if: always()
+        shell: bash
+        env:
+          GL_TOKEN: ${{ secrets.GITLAB_TOKEN_TB }}
+        run: |
+          case "${{ job.status }}" in success) s=success;; cancelled) s=canceled;; *) s=failed;; esac
+          curl -sS --fail-with-body -X POST -H "PRIVATE-TOKEN: $GL_TOKEN" \
+            "https://gitlab.com/api/v4/projects/90139385/statuses/${{ inputs.sha }}" \
+            --data-urlencode "state=$s" --data-urlencode "name=github: ${{ github.job }}" \
+            --data-urlencode "pipeline_id=${{ inputs.pipeline }}" \
+            --data-urlencode "target_url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null
