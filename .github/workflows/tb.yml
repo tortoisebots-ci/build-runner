@@ -1,17 +1,17 @@
 name: TortoiseBots
 
 # Started by the GitLab MR pipeline of tortoisebots/TortoiseBots when a dev -> main MR opens or
-# changes. Builds that exact commit on Linux and Windows and reports each job back to the MR
-# as a commit status. Never runs on its own.
+# changes. Builds that exact commit on Linux and Windows, then starts a short GitLab pipeline
+# on the MR branch whose one job passes only when every build here passed. Never runs on its own.
 on:
   workflow_dispatch:
     inputs:
       sha:
         description: 'Commit of tortoisebots/TortoiseBots to build'
         required: true
-      pipeline:
-        description: 'GitLab pipeline id the statuses attach to'
-        required: true
+      ref:
+        description: 'GitLab branch the result pipeline runs on (the MR source branch)'
+        default: 'dev'
       core_ref:
         description: 'Core branch, tag or commit'
         default: 'main'
@@ -32,17 +32,6 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     steps:
-      - name: Report start to GitLab
-        shell: bash
-        env:
-          GL_TOKEN: ${{ secrets.GITLAB_TOKEN_TB }}
-        run: |
-          s=running
-          curl -sS --fail-with-body -X POST -H "PRIVATE-TOKEN: $GL_TOKEN" \
-            "https://gitlab.com/api/v4/projects/90139385/statuses/${{ inputs.sha }}" \
-            --data-urlencode "state=$s" --data-urlencode "name=github: ${{ github.job }}" \
-            --data-urlencode "pipeline_id=${{ inputs.pipeline }}" \
-            --data-urlencode "target_url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null
       - name: Checkout core
         uses: actions/checkout@v4
         with:
@@ -91,35 +80,12 @@ jobs:
         working-directory: core
         run: cmake --build build -j"$(nproc)"
 
-      - name: Report result to GitLab
-        if: always()
-        shell: bash
-        env:
-          GL_TOKEN: ${{ secrets.GITLAB_TOKEN_TB }}
-        run: |
-          case "${{ job.status }}" in success) s=success;; cancelled) s=canceled;; *) s=failed;; esac
-          curl -sS --fail-with-body -X POST -H "PRIVATE-TOKEN: $GL_TOKEN" \
-            "https://gitlab.com/api/v4/projects/90139385/statuses/${{ inputs.sha }}" \
-            --data-urlencode "state=$s" --data-urlencode "name=github: ${{ github.job }}" \
-            --data-urlencode "pipeline_id=${{ inputs.pipeline }}" \
-            --data-urlencode "target_url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null
   windows:
     runs-on: windows-2022
     timeout-minutes: 120
     env:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
     steps:
-      - name: Report start to GitLab
-        shell: bash
-        env:
-          GL_TOKEN: ${{ secrets.GITLAB_TOKEN_TB }}
-        run: |
-          s=running
-          curl -sS --fail-with-body -X POST -H "PRIVATE-TOKEN: $GL_TOKEN" \
-            "https://gitlab.com/api/v4/projects/90139385/statuses/${{ inputs.sha }}" \
-            --data-urlencode "state=$s" --data-urlencode "name=github: ${{ github.job }}" \
-            --data-urlencode "pipeline_id=${{ inputs.pipeline }}" \
-            --data-urlencode "target_url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null
       - name: Checkout core
         uses: actions/checkout@v4
         with:
@@ -180,15 +146,17 @@ jobs:
         working-directory: core
         run: cmake --build build
 
-      - name: Report result to GitLab
-        if: always()
-        shell: bash
+  report:
+    needs: [linux, windows]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report to GitLab
         env:
-          GL_TOKEN: ${{ secrets.GITLAB_TOKEN_TB }}
+          TRIGGER: ${{ secrets.GITLAB_TRIGGER_TB }}
         run: |
-          case "${{ job.status }}" in success) s=success;; cancelled) s=canceled;; *) s=failed;; esac
-          curl -sS --fail-with-body -X POST -H "PRIVATE-TOKEN: $GL_TOKEN" \
-            "https://gitlab.com/api/v4/projects/90139385/statuses/${{ inputs.sha }}" \
-            --data-urlencode "state=$s" --data-urlencode "name=github: ${{ github.job }}" \
-            --data-urlencode "pipeline_id=${{ inputs.pipeline }}" \
-            --data-urlencode "target_url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null
+          curl -sS --fail-with-body -X POST "https://gitlab.com/api/v4/projects/90139385/trigger/pipeline" \
+            --form-string "token=$TRIGGER" --form-string "ref=${{ inputs.ref }}" \
+            --form-string "variables[GITHUB_BUILD_SHA]=${{ inputs.sha }}" \
+            --form-string "variables[GITHUB_BUILD_RESULTS]=linux=${{ needs.linux.result }} windows=${{ needs.windows.result }}" \
+            --form-string "variables[GITHUB_BUILD_URL]=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null
