@@ -1,0 +1,33 @@
+name: Release runner
+
+# Starts a GitLab runner for one job, so a TortoiseBots release does not use GitLab CI minutes.
+# 1. Run this workflow. 2. Start release-patch / -minor / -major in the project's GitLab pipeline.
+# The runner takes that one job (tag github-release) and stops; without a job it stops after wait_minutes.
+# The release itself, its settings and its secrets stay in GitLab (tortoisebots/gh-workflows).
+on:
+  workflow_dispatch:
+    inputs:
+      wait_minutes:
+        description: 'Minutes to wait for a release job'
+        type: number
+        default: 15
+
+concurrency:
+  group: release-runner
+
+permissions: {}
+
+jobs:
+  runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Run one GitLab job
+        env:
+          CI_SERVER_TOKEN: ${{ secrets.GITLAB_RELEASE_RUNNER_TOKEN }}
+          WAIT_MINUTES: ${{ inputs.wait_minutes }}
+        run: |
+          curl -fsSL -o gitlab-runner https://gitlab-runner-downloads.s3.amazonaws.com/latest/binaries/gitlab-runner-linux-amd64
+          chmod +x gitlab-runner
+          ./gitlab-runner run-single --url https://gitlab.com --executor docker --docker-image alpine:3.20 \
+            --max-builds 1 --wait-timeout $((WAIT_MINUTES * 60))
